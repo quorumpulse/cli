@@ -1,0 +1,43 @@
+{
+  "name": "quorumpulse",
+  "version": "0.1.0",
+  "description": "Zero-dependency offline MCP & AI skill supply-chain auditor and local-parse PreToolUse security hook for Claude Code, Cursor, Windsurf, and Gemini CLI.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "quorumpulse": "./bin/quorumpulse.mjs"
+  },
+  "files": [
+    "bin/",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "security",
+    "audit",
+    "claude-code",
+    "cursor",
+    "pretooluse",
+    "supply-chain",
+    "slopsquatting",
+    "cisa-kev",
+    "enisa-euvd"
+  ],
+  "homepage": "https://quorumpulse.com/advisories/mcp-supply-chain",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/quorumpulse/cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/quorumpulse/cli/issues"
+  },
+  "scripts": {
+    "test": "node --test test/cli.test.mjs"
+  },
+  "dependencies": {}
+}

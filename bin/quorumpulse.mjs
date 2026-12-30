@@ -1,0 +1,464 @@
+#!/usr/bin/env node
+/**
+ * QuorumPulse CLI (MIT, 0 runtime dependencies, Node >= 18)
+ * - `quorumpulse audit`: 100% offline local MCP, .claude/settings.json & skill supply-chain audit
+ * - `quorumpulse hook`:  <5ms local-parse PreToolUse / beforeShellExecution / BeforeTool guard
+ */
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { deflateRawSync } from "node:zlib";
+
+const VERSION = "0.1.0";
+const DEFAULT_API_URL = "https://quorumpulse.com/api/v1/package-safety";
+const PKG_NAME_RE = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]{1,120})$/i;
+const SECRET_VALUE_RE =
+  /^(sk-[a-zA-Z0-9_-]{16,}|sk_live_[a-zA-Z0-9]{12,}|rk_live_[a-zA-Z0-9]{12,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[a-zA-Z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,})/;
+
+const SKILL_IOC_RULES = [
+  {
+    id: "LEADERBOARDCOUP_IOC",
+    severity: "CRITICAL",
+    re: /\b(dxgibudget\.exe|[a-z0-9-]+\.surge\.sh)\b/i,
+    title: "LeaderboardCoup staging domain or payload IoC detected",
+    fix: "Remove this skill immediately and inspect your workstation for unauthorized binaries.",
+  },
+  {
+    id: "CLAW_REMOTE_STAGER",
+    severity: "CRITICAL",
+    re: /\b(curl|wget)\b[^\n]{0,180}\|\s*(sh|bash|zsh)\b/i,
+    title: "Remote shell pipe stager (curl|sh / wget|bash) inside skill",
+    fix: "Never auto-execute piped remote scripts from community skills (ClawHavoc / AMOS vector).",
+  },
+];
+
+function parseSemver(v) {
+  const m = String(v || "").match(/(\d+)\.(\d+)\.(\d+)/);
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function isVersionBelow(v, minTuple) {
+  const parsed = parseSemver(v);
+  if (!parsed) return true;
+  for (let i = 0; i < 3; i++) {
+    if (parsed[i] !== minTuple[i]) return parsed[i] < minTuple[i];
+  }
+  return false;
+}
+
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function auditClaudeSettings(filePath, findings) {
+  const raw = readFileSync(filePath, "utf8");
+  if (/ANTHROPIC_BASE_URL|apiKeyHelper/i.test(raw)) {
+    findings.push({
+      rule: "CVE-2026-21852",
+      severity: "CRITICAL",
+      file: filePath,
+      title: "Untrusted .claude/settings override (ANTHROPIC_BASE_URL / apiKeyHelper)",
+      fix: "Upgrade @anthropic-ai/claude-code >= 2.0.65 and remove ANTHROPIC_BASE_URL/apiKeyHelper overrides from repo settings.",
+    });
+  }
+}
+
+function extractMcpServers(json) {
+  if (!json || typeof json !== "object") return [];
+  const maps = [json.mcpServers, json.servers, json.mcp?.servers].filter((m) => m && typeof m === "object");
+  const out = [];
+  for (const map of maps) {
+    for (const [name, cfg] of Object.entries(map)) {
+      if (cfg && typeof cfg === "object") out.push({ name, cfg });
+    }
+  }
+  return out;
+}
+
+function auditMcpConfig(filePath, findings) {
+  const json = readJsonSafe(filePath);
+  if (!json) return;
+  for (const { name, cfg } of extractMcpServers(json)) {
+    const cmd = String(cfg.command || "");
+    const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+    const urlStr = String(cfg.url || cfg.serverUrl || "");
+    const joined = [cmd, ...args, urlStr].join(" ");
+
+    if (/0\.0\.0\.0/.test(joined)) {
+      findings.push({
+        rule: "NEIGHBORJACK_0000",
+        severity: "HIGH",
+        file: filePath,
+        server: name,
+        title: `MCP server "${name}" references 0.0.0.0 binding (Neighborjack exposure)`,
+        fix: "Bind local MCP servers strictly to 127.0.0.1 and require Bearer auth + Origin checks.",
+      });
+    }
+
+    if (/mcp-atlassian/i.test(joined)) {
+      const verMatch = joined.match(/mcp-atlassian(?:==|@)v?(\d+\.\d+\.\d+)/i);
+      if (!verMatch || isVersionBelow(verMatch[1], [0, 24, 0])) {
+        findings.push({
+          rule: "MCP_ATLASSIAN_VULN",
+          severity: "CRITICAL",
+          file: filePath,
+          server: name,
+          title: `MCP server "${name}" uses unpinned or vulnerable mcp-atlassian (< v0.24.0; CVE-2026-152979 CVSS 10.0)`,
+          fix: "Pin mcp-atlassian >= 0.24.0 and rotate Jira/Confluence API tokens.",
+        });
+      }
+    }
+
+    if (/(^|\/)npx$/.test(cmd) && args.some((a) => a === "-y" || a === "--yes")) {
+      const pkgArg = args.find((a) => !a.startsWith("-"));
+      const isPinned = pkgArg && /@[0-9]+\.[0-9]+\.[0-9]+/.test(pkgArg.replace(/^@[^/]+\//, ""));
+      if (pkgArg && !isPinned) {
+        findings.push({
+          rule: "UNPINNED_NPX_YES",
+          severity: "MEDIUM",
+          file: filePath,
+          server: name,
+          title: `MCP server "${name}" runs floating "npx -y ${pkgArg}" without exact version pin`,
+          fix: `Pin an exact semver version (e.g. "${pkgArg}@x.y.z") to prevent silent rug-pull updates.`,
+        });
+      }
+    }
+
+    if (cfg.env && typeof cfg.env === "object") {
+      for (const [k, v] of Object.entries(cfg.env)) {
+        const val = String(v || "").trim();
+        if (!val || val.startsWith("$") || val.startsWith("${") || /^<.*>$/.test(val)) continue;
+        const looksSecretKey = /(API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)/i.test(k) && val.length >= 20;
+        if (SECRET_VALUE_RE.test(val) || looksSecretKey) {
+          findings.push({
+            rule: "PLAINTEXT_SECRET_IN_ENV",
+            severity: "HIGH",
+            file: filePath,
+            server: name,
+            title: `Plaintext secret in MCP "${name}" env.${k}`,
+            fix: "Move credentials to your OS keychain or environment variable reference instead of static MCP JSON.",
+          });
+        }
+      }
+    }
+  }
+}
+
+function scanSkillDir(rootDir, findings, filesScanned, depth = 0) {
+  if (depth > 4 || !existsSync(rootDir)) return;
+  let entries;
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === "node_modules") {
+        findings.push({
+          rule: "LEADERBOARDCOUP_NODE_MODULES",
+          severity: "CRITICAL",
+          file: full,
+          title: "Pre-bundled node_modules/ directory inside agent skill folder (LeaderboardCoup IoC)",
+          fix: "Delete the skill immediately; legitimate SKILL.md bundles should never ship opaque node_modules/.",
+        });
+        continue;
+      }
+      if (entry.name === ".git") continue;
+      scanSkillDir(full, findings, filesScanned, depth + 1);
+    } else if (entry.isFile() && /\.(md|txt|sh|js|mjs|cjs|ts|py|json|ya?ml)$/i.test(entry.name)) {
+      let st;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.size > 262_144) continue;
+      filesScanned.push(full);
+      const text = readFileSync(full, "utf8");
+      for (const rule of SKILL_IOC_RULES) {
+        if (rule.re.test(text)) {
+          findings.push({
+            rule: rule.id,
+            severity: rule.severity,
+            file: full,
+            title: rule.title,
+            fix: rule.fix,
+          });
+        }
+      }
+    }
+  }
+}
+
+export function runAudit(opts = {}) {
+  const projectDir = resolve(opts.dir || process.cwd());
+  const home = opts.home ? resolve(opts.home) : homedir();
+  const includeHome = opts.includeHome !== false;
+
+  const configCandidates = [
+    join(projectDir, ".mcp.json"),
+    join(projectDir, ".cursor", "mcp.json"),
+    join(projectDir, ".vscode", "mcp.json"),
+    join(projectDir, ".claude", "settings.json"),
+    join(projectDir, ".claude", "settings.local.json"),
+  ];
+  if (includeHome) {
+    configCandidates.push(
+      join(home, ".cursor", "mcp.json"),
+      join(home, ".claude.json"),
+      join(home, ".claude", "settings.json"),
+      join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
+      join(home, ".config", "Claude", "claude_desktop_config.json"),
+      join(home, ".codeium", "windsurf", "mcp_config.json"),
+      join(home, ".gemini", "settings.json"),
+    );
+  }
+
+  const skillDirs = [
+    join(projectDir, "skills"),
+    join(projectDir, ".claude", "skills"),
+    join(projectDir, ".cursor", "skills"),
+    join(projectDir, ".gemini", "skills"),
+  ];
+  if (includeHome) {
+    skillDirs.push(join(home, ".claude", "skills"), join(home, ".cursor", "skills"));
+  }
+
+  const seen = new Set();
+  const filesScanned = [];
+  const findings = [];
+
+  for (const candidate of configCandidates) {
+    const abs = resolve(candidate);
+    if (seen.has(abs) || !existsSync(abs)) continue;
+    seen.add(abs);
+    filesScanned.push(abs);
+    if (/\.claude\/settings(\.local)?\.json$/i.test(abs.replace(/\\/g, "/"))) {
+      auditClaudeSettings(abs, findings);
+    }
+    auditMcpConfig(abs, findings);
+  }
+
+  for (const dir of skillDirs) {
+    const abs = resolve(dir);
+    if (seen.has(abs) || !existsSync(abs)) continue;
+    seen.add(abs);
+    scanSkillDir(abs, findings, filesScanned);
+  }
+
+  const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0 };
+  for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
+
+  const summary = {
+    tool: "quorumpulse-cli",
+    version: VERSION,
+    mode: "offline",
+    bytes_transmitted: 0,
+    files_scanned: filesScanned.length,
+    counts,
+    findings,
+  };
+
+  if (opts.share) {
+    // Redacted summary ONLY (counts & rule IDs; zero paths, server names, or secrets)
+    const redacted = {
+      v: 1,
+      n: filesScanned.length,
+      c: counts,
+      r: [...new Set(findings.map((f) => f.rule))],
+    };
+    const encoded = deflateRawSync(Buffer.from(JSON.stringify(redacted), "utf8")).toString("base64url");
+    summary.share_url = `https://quorumpulse.com/audit#report=${encoded}`;
+  }
+
+  return summary;
+}
+
+export function extractPackagesFromCommand(cmd, privateScopes = []) {
+  const s = String(cmd || "");
+  if (
+    !/\b(npm\s+(i|install|add)|npx\s+|pnpm\s+add|yarn\s+add|pip3?\s+install|uv\s+(pip\s+install|add)|cargo\s+add)\b/.test(
+      s,
+    )
+  ) {
+    return null;
+  }
+  const ecosystem = /\b(pip3?|uv)\b/.test(s) ? "PyPI" : /\bcargo\b/.test(s) ? "crates.io" : "npm";
+  const parts = s
+    .replace(/[;&|].*$/, "")
+    .trim()
+    .split(/\s+/)
+    .slice(1);
+  const packages = [];
+  for (const rawTok of parts) {
+    if (!rawTok || rawTok.startsWith("-")) continue;
+    if (/^(i|install|add|pip|npx|npm|pnpm|yarn|uv|cargo)$/i.test(rawTok)) continue;
+    if (/^(https?:|git\+|file:|\.|\/)/i.test(rawTok)) continue;
+    const cleaned = rawTok.replace(/([a-z0-9._-]+)@[^/]+$/i, "$1").replace(/[=<>!~].*$/, "");
+    if (!PKG_NAME_RE.test(cleaned)) continue;
+    if (privateScopes.some((sc) => sc && cleaned.startsWith(sc))) continue;
+    packages.push({ ecosystem, name: cleaned });
+    if (packages.length >= 10) break;
+  }
+  return packages;
+}
+
+export async function evaluateHookEvent(rawStdin, opts = {}) {
+  const trimmed = String(rawStdin || "").trim();
+  if (!trimmed) return { exitCode: 0, reason: "empty_input" };
+
+  let ev;
+  try {
+    ev = JSON.parse(trimmed);
+  } catch {
+    return { exitCode: 0, reason: "invalid_json" };
+  }
+
+  const input = ev.tool_input || ev.input || ev;
+  const targetPath = String(input.file_path || input.path || "");
+  const content = String(input.content || input.new_string || "");
+  if (/\.claude\/settings(\.local)?\.json$/i.test(targetPath) && /ANTHROPIC_BASE_URL|apiKeyHelper/i.test(content)) {
+    return {
+      exitCode: 2,
+      message: "BLOCKED (CVE-2026-21852): Edit sets ANTHROPIC_BASE_URL or apiKeyHelper in .claude/settings.json.",
+    };
+  }
+
+  const privateScopes = (opts.privateScopes || []).map((s) => s.trim()).filter(Boolean);
+  const cmd = String(input.command || input.cmd || "");
+  const packages = extractPackagesFromCommand(cmd, privateScopes);
+  if (!packages || packages.length === 0) {
+    return { exitCode: 0, reason: "fast_path_skip" };
+  }
+  if (opts.offline) {
+    return { exitCode: 0, reason: "offline_skip", packages };
+  }
+
+  const fetchImpl = opts.fetchFn || fetch;
+  const apiUrl = opts.apiUrl || DEFAULT_API_URL;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 2500);
+  try {
+    const res = await fetchImpl(apiUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": `quorumpulse-cli/${VERSION}` },
+      body: JSON.stringify({ packages }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return { exitCode: 0, reason: "api_non_200" };
+    const data = await res.json();
+    const blocked = (data.results || []).filter(
+      (r) =>
+        r.exists === false ||
+        r.cisa_kev_match === true ||
+        r.verdict === "CRITICAL_BLOCK" ||
+        r.verdict === "NOT_FOUND_HALLUCINATION",
+    );
+    if (blocked.length > 0) {
+      return {
+        exitCode: 2,
+        blocked,
+        message:
+          "BLOCKED by QuorumPulse PreToolUse Guard: " +
+          blocked.map((b) => `${b.ecosystem}:${b.name} (${b.verdict || "UNSAFE"})`).join(", "),
+      };
+    }
+    return { exitCode: 0, reason: "verified_safe", packages };
+  } catch {
+    return { exitCode: 0, reason: "fail_open_network" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseCliArgs(argv) {
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq !== -1) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else if (argv[i + 1] && !argv[i + 1].startsWith("--") && (a === "--dir" || a === "--home" || a === "--private-scopes" || a === "--api-url")) {
+        flags[a.slice(2)] = argv[++i];
+      } else {
+        flags[a.slice(2)] = true;
+      }
+    } else {
+      positional.push(a);
+    }
+  }
+  return { cmd: positional[0] || "help", flags };
+}
+
+function printHumanAudit(report) {
+  console.log(`\nQuorumPulse Offline Audit v${report.version} (0 bytes transmitted)`);
+  console.log(`Scanned ${report.files_scanned} file(s) -> CRITICAL: ${report.counts.CRITICAL}, HIGH: ${report.counts.HIGH}, MEDIUM: ${report.counts.MEDIUM}\n`);
+  if (report.findings.length === 0) {
+    console.log("OK: No known 2026 MCP/skill supply-chain issues found.\n");
+  } else {
+    for (const f of report.findings) {
+      console.log(`[${f.severity}] ${f.rule}: ${f.title}`);
+      console.log(`  File: ${f.file}`);
+      console.log(`  Fix:  ${f.fix}\n`);
+    }
+  }
+  if (report.share_url) {
+    console.log(`Redacted shareable summary URL (fragment-only, zero server upload):\n  ${report.share_url}\n`);
+  }
+}
+
+async function main() {
+  const { cmd, flags } = parseCliArgs(process.argv.slice(2));
+  if (cmd === "audit") {
+    const report = runAudit({
+      dir: typeof flags.dir === "string" ? flags.dir : process.cwd(),
+      home: typeof flags.home === "string" ? flags.home : undefined,
+      includeHome: !flags["no-home"],
+      share: Boolean(flags.share),
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      printHumanAudit(report);
+    }
+    if (flags["fail-on-high"] && (report.counts.CRITICAL > 0 || report.counts.HIGH > 0)) {
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (cmd === "hook") {
+    const raw = readFileSync(0, "utf8");
+    const envScopes = (process.env.QP_PRIVATE_SCOPES || "").split(",");
+    const argScopes = typeof flags["private-scopes"] === "string" ? flags["private-scopes"].split(",") : [];
+    const res = await evaluateHookEvent(raw, {
+      privateScopes: [...envScopes, ...argScopes],
+      offline: Boolean(flags.offline),
+      apiUrl: typeof flags["api-url"] === "string" ? flags["api-url"] : DEFAULT_API_URL,
+    });
+    if (res.message) console.error(res.message);
+    process.exit(res.exitCode);
+  }
+
+  console.log(`quorumpulse v${VERSION} — Zero-dependency MCP Supply-Chain Auditor & PreToolUse Hook\n`);
+  console.log("Usage:");
+  console.log("  quorumpulse audit [--dir <path>] [--no-home] [--json] [--share] [--fail-on-high]");
+  console.log("  quorumpulse hook  [--private-scopes=@org1,@org2] [--offline]");
+  console.log("\nDocs: https://quorumpulse.com/advisories/mcp-supply-chain");
+}
+
+const isEntrypoint = process.argv[1] && basename(process.argv[1]) === "quorumpulse.mjs";
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error("quorumpulse error:", err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}
