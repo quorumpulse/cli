@@ -4,12 +4,13 @@
  * - `quorumpulse audit`: 100% offline local MCP, .claude/settings.json & skill supply-chain audit
  * - `quorumpulse hook`:  <5ms local-parse PreToolUse / beforeShellExecution / BeforeTool guard
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const DEFAULT_API_URL = "https://quorumpulse.com/api/v1/package-safety";
 const PKG_NAME_RE = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]{1,120})$/i;
 const SECRET_VALUE_RE =
@@ -455,7 +456,14 @@ async function main() {
   console.log("\nDocs: https://quorumpulse.com/advisories/mcp-supply-chain");
 }
 
-const isEntrypoint = process.argv[1] && basename(process.argv[1]) === "quorumpulse.mjs";
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
 if (isEntrypoint) {
   main().catch((err) => {
     console.error("quorumpulse error:", err instanceof Error ? err.message : String(err));

@@ -1,10 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { evaluateHookEvent, extractPackagesFromCommand, runAudit } from "../bin/quorumpulse.mjs";
+
+test("CLI entrypoint executes properly when invoked through an npx-style symlink named quorumpulse", () => {
+  const dir = mkdtempSync(join(tmpdir(), "qp-bin-"));
+  try {
+    const link = join(dir, "quorumpulse");
+    symlinkSync(resolve("bin/quorumpulse.mjs"), link);
+    const out = execFileSync(process.execPath, [link, "audit", "--dir", dir, "--no-home", "--json"], {
+      encoding: "utf8",
+    });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.tool, "quorumpulse-cli");
+    assert.equal(parsed.version, "0.1.1");
+    assert.equal(parsed.mode, "offline");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("offline audit detects CVE-2026-21852, LeaderboardCoup, mcp-atlassian, 0.0.0.0, unpinned npx, and secrets", () => {
   const dir = mkdtempSync(join(tmpdir(), "qp-audit-"));
