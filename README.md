@@ -14,7 +14,7 @@ npx quorumpulse audit --dir .
 
 Checks:
 - **CVE-2026-21852:** `.claude/settings.json` / `.claude/settings.local.json` overriding `ANTHROPIC_BASE_URL` or `apiKeyHelper`
-- **LeaderboardCoup / ClawHavoc IoCs:** pre-bundled `node_modules/` inside skill folders, `surge.sh` staging links, `dxgibudget.exe`, and `curl | sh` / `wget | bash` remote stagers
+- **LeaderboardCoup / ClawHavoc IoCs:** pre-bundled `node_modules/` or symlinks inside skill folders, `surge.sh` staging links, `dxgibudget.exe`, and `curl | sh` / `wget | bash` remote stagers
 - **mcp-atlassian 2026 CVEs (`CVE-2026-152979` CVSS 10.0):** unpinned or `< 0.24.0` `mcp-atlassian` entries
 - **Neighborjack `0.0.0.0` Bindings:** local MCP servers listening on all network interfaces
 - **Unpinned `npx -y`:** floating MCP commands without exact `@x.y.z` semver pins

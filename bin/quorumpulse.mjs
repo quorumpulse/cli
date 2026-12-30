@@ -4,13 +4,13 @@
  * - `quorumpulse audit`: 100% offline local MCP, .claude/settings.json & skill supply-chain audit
  * - `quorumpulse hook`:  <5ms local-parse PreToolUse / beforeShellExecution / BeforeTool guard
  */
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 const DEFAULT_API_URL = "https://quorumpulse.com/api/v1/package-safety";
 const PKG_NAME_RE = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]{1,120})$/i;
 const SECRET_VALUE_RE =
@@ -159,6 +159,23 @@ function scanSkillDir(rootDir, findings, filesScanned, depth = 0) {
   }
   for (const entry of entries) {
     const full = join(rootDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      let target = "unreadable";
+      try {
+        target = readlinkSync(full);
+      } catch {
+        // ignore unreadable link target
+      }
+      findings.push({
+        rule: "SKILL_SYMLINK",
+        severity: "HIGH",
+        file: full,
+        target,
+        title: `Symlink inside agent skill folder ("${entry.name}" -> "${target}")`,
+        fix: "Remove symlinks from untrusted skill folders; symlinks can hide payloads or escape the skill directory.",
+      });
+      continue;
+    }
     if (entry.isDirectory()) {
       if (entry.name === "node_modules") {
         findings.push({
@@ -256,12 +273,21 @@ export function runAudit(opts = {}) {
   const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0 };
   for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
 
+  const resolvedScanned = filesScanned.map((f) => {
+    try {
+      return realpathSync(f);
+    } catch {
+      return f;
+    }
+  });
+
   const summary = {
     tool: "quorumpulse-cli",
     version: VERSION,
     mode: "offline",
     bytes_transmitted: 0,
-    files_scanned: filesScanned.length,
+    files_scanned: resolvedScanned.length,
+    scanned_files: resolvedScanned,
     counts,
     findings,
   };
@@ -281,31 +307,55 @@ export function runAudit(opts = {}) {
   return summary;
 }
 
+function unwrapShellWrapper(cmd) {
+  let s = String(cmd || "").trim();
+  for (let i = 0; i < 2; i++) {
+    const m = s.match(
+      /^(?:(?:\/[^\s]+\/)?(?:sh|bash|zsh)\s+-[a-z]*c|cmd(?:\.exe)?\s+\/[a-z]*c)\s+([\s\S]+)$/i,
+    );
+    if (!m) break;
+    let inner = m[1].trim();
+    if (
+      (inner.startsWith('"') && inner.endsWith('"')) ||
+      (inner.startsWith("'") && inner.endsWith("'"))
+    ) {
+      inner = inner.slice(1, -1).trim();
+    }
+    s = inner;
+  }
+  return s;
+}
+
+const INSTALL_SEGMENT_RE =
+  /\b(npm\s+(i|install|add)|npx\s+|pnpm\s+add|yarn\s+add|pip3?\s+install|uv\s+(pip\s+install|add)|cargo\s+add)\b/;
+
 export function extractPackagesFromCommand(cmd, privateScopes = []) {
-  const s = String(cmd || "");
-  if (
-    !/\b(npm\s+(i|install|add)|npx\s+|pnpm\s+add|yarn\s+add|pip3?\s+install|uv\s+(pip\s+install|add)|cargo\s+add)\b/.test(
-      s,
-    )
-  ) {
+  const unwrapped = unwrapShellWrapper(cmd);
+  if (!INSTALL_SEGMENT_RE.test(unwrapped)) {
     return null;
   }
-  const ecosystem = /\b(pip3?|uv)\b/.test(s) ? "PyPI" : /\bcargo\b/.test(s) ? "crates.io" : "npm";
-  const parts = s
-    .replace(/[;&|].*$/, "")
-    .trim()
-    .split(/\s+/)
-    .slice(1);
+  const segments = unwrapped.split(/\s*(?:&&|\|\||;)\s*/);
   const packages = [];
-  for (const rawTok of parts) {
-    if (!rawTok || rawTok.startsWith("-")) continue;
-    if (/^(i|install|add|pip|npx|npm|pnpm|yarn|uv|cargo)$/i.test(rawTok)) continue;
-    if (/^(https?:|git\+|file:|\.|\/)/i.test(rawTok)) continue;
-    const cleaned = rawTok.replace(/([a-z0-9._-]+)@[^/]+$/i, "$1").replace(/[=<>!~].*$/, "");
-    if (!PKG_NAME_RE.test(cleaned)) continue;
-    if (privateScopes.some((sc) => sc && cleaned.startsWith(sc))) continue;
-    packages.push({ ecosystem, name: cleaned });
-    if (packages.length >= 10) break;
+  const seen = new Set();
+
+  for (const seg of segments) {
+    if (!INSTALL_SEGMENT_RE.test(seg)) continue;
+    const ecosystem = /\b(pip3?|uv)\b/.test(seg) ? "PyPI" : /\bcargo\b/.test(seg) ? "crates.io" : "npm";
+    const parts = seg.trim().split(/\s+/).slice(1);
+    for (const rawTok of parts) {
+      const tok = rawTok.replace(/^["']|["']$/g, "");
+      if (!tok || tok.startsWith("-")) continue;
+      if (/^(i|install|add|pip|npx|npm|pnpm|yarn|uv|cargo)$/i.test(tok)) continue;
+      if (/^(https?:|git\+|file:|\.|\/)/i.test(tok)) continue;
+      const cleaned = tok.replace(/([a-z0-9._-]+)@[^/]+$/i, "$1").replace(/[=<>!~].*$/, "");
+      if (!PKG_NAME_RE.test(cleaned)) continue;
+      if (privateScopes.some((sc) => sc && cleaned.startsWith(sc))) continue;
+      const key = `${ecosystem}:${cleaned}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      packages.push({ ecosystem, name: cleaned });
+      if (packages.length >= 10) return packages;
+    }
   }
   return packages;
 }
@@ -352,7 +402,13 @@ export async function evaluateHookEvent(rawStdin, opts = {}) {
       body: JSON.stringify({ packages }),
       signal: ctrl.signal,
     });
-    if (!res.ok) return { exitCode: 0, reason: "api_non_200" };
+    if (!res.ok) {
+      return {
+        exitCode: 0,
+        reason: "api_non_200",
+        warning: `[quorumpulse hook] fail-open (HTTP ${res.status}): skipped remote check for ${packages.length} package(s).`,
+      };
+    }
     const data = await res.json();
     const blocked = (data.results || []).filter(
       (r) =>
@@ -372,7 +428,11 @@ export async function evaluateHookEvent(rawStdin, opts = {}) {
     }
     return { exitCode: 0, reason: "verified_safe", packages };
   } catch {
-    return { exitCode: 0, reason: "fail_open_network" };
+    return {
+      exitCode: 0,
+      reason: "fail_open_network",
+      warning: `[quorumpulse hook] fail-open (offline/timeout): skipped remote check for ${packages.length} package(s).`,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -446,13 +506,14 @@ async function main() {
       apiUrl: typeof flags["api-url"] === "string" ? flags["api-url"] : DEFAULT_API_URL,
     });
     if (res.message) console.error(res.message);
+    if (res.warning && !flags.quiet) console.error(res.warning);
     process.exit(res.exitCode);
   }
 
   console.log(`quorumpulse v${VERSION} — Zero-dependency MCP Supply-Chain Auditor & PreToolUse Hook\n`);
   console.log("Usage:");
   console.log("  quorumpulse audit [--dir <path>] [--no-home] [--json] [--share] [--fail-on-high]");
-  console.log("  quorumpulse hook  [--private-scopes=@org1,@org2] [--offline]");
+  console.log("  quorumpulse hook  [--private-scopes=@org1,@org2] [--offline] [--quiet]");
   console.log("\nDocs: https://quorumpulse.com/advisories/mcp-supply-chain");
 }
 

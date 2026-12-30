@@ -1,6 +1,6 @@
 {
   "name": "quorumpulse",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency offline MCP & AI skill supply-chain auditor and local-parse PreToolUse security hook for Claude Code, Cursor, Windsurf, and Gemini CLI.",
   "license": "MIT",
   "type": "module",
