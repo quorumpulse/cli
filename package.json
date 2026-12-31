@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "quorumpulse": "./bin/quorumpulse.mjs"
+    "quorumpulse": "bin/quorumpulse.mjs"
   },
   "files": [
     "bin/",
@@ -31,7 +31,7 @@
   "homepage": "https://quorumpulse.com/advisories/mcp-supply-chain",
   "repository": {
     "type": "git",
-    "url": "https://github.com/quorumpulse/cli.git"
+    "url": "git+https://github.com/quorumpulse/cli.git"
   },
   "bugs": {
     "url": "https://github.com/quorumpulse/cli/issues"
