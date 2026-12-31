@@ -13,13 +13,15 @@ import {
   readlinkSync,
   realpathSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
+import { assertMcpHash, fetchMcpToolsHash } from "../src/sdk.mjs";
 
-const VERSION = "0.1.4";
+const VERSION = "0.1.5";
 const DEFAULT_API_URL = "https://quorumpulse.com/api/v1/package-safety";
 const PKG_NAME_RE = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]{1,120})$/i;
 const SECRET_VALUE_RE =
@@ -565,7 +567,7 @@ function parseCliArgs(argv) {
       const eq = a.indexOf("=");
       if (eq !== -1) {
         flags[a.slice(2, eq)] = a.slice(eq + 1);
-      } else if (argv[i + 1] && !argv[i + 1].startsWith("--") && (a === "--dir" || a === "--home" || a === "--private-scopes" || a === "--api-url")) {
+      } else if (argv[i + 1] && !argv[i + 1].startsWith("--") && (a === "--dir" || a === "--home" || a === "--private-scopes" || a === "--api-url" || a === "--file")) {
         flags[a.slice(2)] = argv[++i];
       } else {
         flags[a.slice(2)] = true;
@@ -604,6 +606,107 @@ function printHumanAudit(report) {
   }
 }
 
+export function discoverRemoteMcpServers(dir) {
+  const root = resolve(dir || process.cwd());
+  const candidates = [
+    ".mcp.json",
+    "mcp.json",
+    join(".cursor", "mcp.json"),
+    join(".vscode", "mcp.json"),
+    join(".claude", "settings.json"),
+  ];
+  const servers = {};
+  for (const rel of candidates) {
+    const full = join(root, rel);
+    if (!existsSync(full)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(full, "utf8"));
+      const map = parsed?.mcpServers || parsed?.servers || {};
+      if (!map || typeof map !== "object") continue;
+      for (const [name, cfg] of Object.entries(map)) {
+        const url = typeof cfg?.url === "string" ? cfg.url.trim() : typeof cfg?.serverUrl === "string" ? cfg.serverUrl.trim() : "";
+        if (url && /^https?:\/\//i.test(url)) {
+          servers[name] = { url, source: rel };
+        }
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  return servers;
+}
+
+export async function runLock(opts = {}) {
+  const root = resolve(opts.dir || process.cwd());
+  const lockPath = resolve(root, opts.file || "mcp.lock.json");
+  const mode = opts.check ? "check" : "write";
+
+  if (mode === "check") {
+    if (!existsSync(lockPath)) {
+      return { ok: false, mode: "check", lock_file: lockPath, error: "lockfile_not_found", drift: [], verified: [] };
+    }
+    const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+    const entries = Object.entries(lock?.servers || {});
+    const verified = [];
+    const drift = [];
+    const errors = [];
+    for (const [name, pin] of entries) {
+      try {
+        const res = await assertMcpHash(pin.url, pin.sha256, { fetchFn: opts.fetchFn });
+        verified.push({ name, url: pin.url, sha256: res.manifest_hash, tool_count: res.tool_count });
+      } catch (err) {
+        if (err?.code === "MCP_HASH_MISMATCH") {
+          drift.push({ name, url: pin.url, expected: err.expected, actual: err.actual });
+        } else {
+          errors.push({ name, url: pin.url, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+    }
+    return {
+      ok: drift.length === 0 && errors.length === 0,
+      mode: "check",
+      lock_file: lockPath,
+      verified,
+      drift,
+      errors,
+    };
+  }
+
+  const discovered = discoverRemoteMcpServers(root);
+  const locked = {};
+  const failed = [];
+  for (const [name, info] of Object.entries(discovered)) {
+    const snap = await fetchMcpToolsHash(info.url, { fetchFn: opts.fetchFn });
+    if (snap.ok && snap.manifest_hash) {
+      locked[name] = {
+        url: info.url,
+        source: info.source,
+        sha256: snap.manifest_hash,
+        tool_count: snap.tool_count,
+        pinned_at: snap.checked_at,
+      };
+    } else {
+      failed.push({ name, url: info.url, error: snap.error || "probe_failed" });
+    }
+  }
+
+  const payload = {
+    schema_version: 1,
+    generator: `quorumpulse@${VERSION}`,
+    generated_at: new Date().toISOString(),
+    servers: locked,
+  };
+  writeFileSync(lockPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  return {
+    ok: failed.length === 0,
+    mode: "write",
+    lock_file: lockPath,
+    pinned_count: Object.keys(locked).length,
+    servers: locked,
+    failed,
+  };
+}
+
 async function main() {
   const { cmd, flags } = parseCliArgs(process.argv.slice(2));
   if (cmd === "audit") {
@@ -624,6 +727,29 @@ async function main() {
     return;
   }
 
+  if (cmd === "lock") {
+    const res = await runLock({
+      dir: typeof flags.dir === "string" ? flags.dir : process.cwd(),
+      file: typeof flags.file === "string" ? flags.file : "mcp.lock.json",
+      check: Boolean(flags.check),
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.mode === "check") {
+      console.log(`\nQuorumPulse MCP Lock Check (${res.verified.length} verified, ${res.drift.length} drift, ${res.errors?.length || 0} errors)`);
+      for (const d of res.drift) {
+        console.log(`[DRIFT] ${d.name} (${d.url}): expected ${d.expected.slice(0, 12)}, got ${d.actual.slice(0, 12)}`);
+      }
+      for (const e of res.errors || []) {
+        console.log(`[ERROR] ${e.name} (${e.url}): ${e.error}`);
+      }
+    } else {
+      console.log(`\nWrote ${res.lock_file} (${res.pinned_count} remote MCP server(s) pinned, ${res.failed.length} skipped).`);
+    }
+    if (!res.ok) process.exit(1);
+    return;
+  }
+
   if (cmd === "hook") {
     const raw = readFileSync(0, "utf8");
     const envScopes = (process.env.QP_PRIVATE_SCOPES || "").split(",");
@@ -638,11 +764,12 @@ async function main() {
     process.exit(res.exitCode);
   }
 
-  console.log(`quorumpulse v${VERSION} — Zero-dependency MCP Supply-Chain Auditor & PreToolUse Hook\n`);
+  console.log(`quorumpulse v${VERSION} — Zero-dependency MCP Supply-Chain Auditor, Lockfile Pinner & PreToolUse Hook\n`);
   console.log("Usage:");
   console.log("  quorumpulse audit [--dir <path>] [--no-home] [--json] [--share] [--fail-on-high]");
+  console.log("  quorumpulse lock  [--dir <path>] [--file mcp.lock.json] [--check] [--json]");
   console.log("  quorumpulse hook  [--private-scopes=@org1,@org2] [--offline] [--quiet]");
-  console.log("\nDocs: https://quorumpulse.com/advisories/mcp-supply-chain");
+  console.log("\nDocs: https://quorumpulse.com/mcp-registry");
 }
 
 const isEntrypoint = (() => {

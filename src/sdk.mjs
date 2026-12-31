@@ -1,0 +1,255 @@
+/**
+ * QuorumPulse Zero-Dependency Runtime SDK (MIT, Node >= 18)
+ * - pickHealthy(providers, opts): returns the healthiest non-divergent AI/cloud provider before retrying
+ * - assertMcpHash(serverUrl, expectedSha256, opts): 1-line runtime MCP rug-pull circuit breaker
+ * - fetchMcpToolsHash(serverUrl, opts): compute deterministic SHA-256 hash of a remote MCP tools/list manifest
+ */
+import { createHash } from "node:crypto";
+
+const DEFAULT_STACK_HEALTH_URL = "https://quorumpulse.com/api/v1/stack-health";
+
+function canonicalizeJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalizeJson).join(",") + "]";
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalizeJson(value[k])).join(",") + "}";
+}
+
+export function computeMcpManifestHash(tools) {
+  const normalized = (Array.isArray(tools) ? tools : [])
+    .map((t) => ({
+      name: String(t?.name || ""),
+      description: String(t?.description || ""),
+      inputSchema: t?.inputSchema ?? null,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(canonicalizeJson(normalized)).digest("hex");
+}
+
+function extractJsonRpcPayload(rawText) {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  // Streamable HTTP SSE format: find last `data: {...}` JSON-RPC message
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (line.startsWith("data:")) {
+      const payload = line.slice(5).trim();
+      if (payload.startsWith("{")) {
+        try {
+          return JSON.parse(payload);
+        } catch {
+          // continue
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export async function fetchMcpToolsHash(serverUrl, opts = {}) {
+  const fetchFn = opts.fetchFn || globalThis.fetch;
+  const timeoutMs = Number(opts.timeoutMs) || 6000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const headers = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    ...(opts.headers || {}),
+  };
+
+  try {
+    const res = await fetchFn(serverUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        url: serverUrl,
+        http_status: res.status,
+        tool_count: 0,
+        manifest_hash: null,
+        error: `HTTP ${res.status}`,
+      };
+    }
+    const text = await res.text();
+    const rpc = extractJsonRpcPayload(text);
+    const tools = rpc?.result?.tools;
+    if (!Array.isArray(tools)) {
+      return {
+        ok: false,
+        url: serverUrl,
+        http_status: res.status,
+        tool_count: 0,
+        manifest_hash: null,
+        error: "invalid_tools_list_response",
+      };
+    }
+    return {
+      ok: true,
+      url: serverUrl,
+      http_status: res.status,
+      tool_count: tools.length,
+      manifest_hash: computeMcpManifestHash(tools),
+      checked_at: new Date().toISOString(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      url: serverUrl,
+      http_status: null,
+      tool_count: 0,
+      manifest_hash: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function assertMcpHash(serverUrl, expectedSha256, opts = {}) {
+  const expected = String(expectedSha256 || "").trim().toLowerCase();
+  if (!expected || expected.length < 12) {
+    const err = new Error("assertMcpHash requires a valid expected SHA-256 hash.");
+    err.code = "INVALID_EXPECTED_HASH";
+    throw err;
+  }
+  const snap = await fetchMcpToolsHash(serverUrl, opts);
+  if (!snap.ok || !snap.manifest_hash) {
+    if (opts.failOpen) {
+      return { ok: true, skipped: true, reason: snap.error || "probe_failed", url: serverUrl };
+    }
+    const err = new Error(`Failed to verify MCP manifest for ${serverUrl}: ${snap.error || "probe_failed"}`);
+    err.code = "MCP_PROBE_FAILED";
+    err.details = snap;
+    throw err;
+  }
+  const actual = snap.manifest_hash.toLowerCase();
+  const matched = actual === expected || actual.startsWith(expected);
+  if (!matched) {
+    const err = new Error(
+      `MCP rug-pull / schema drift detected for ${serverUrl}: expected ${expected.slice(0, 16)}, got ${actual.slice(0, 16)}`,
+    );
+    err.code = "MCP_HASH_MISMATCH";
+    err.expected = expected;
+    err.actual = actual;
+    err.details = snap;
+    throw err;
+  }
+  return {
+    ok: true,
+    verified: true,
+    url: serverUrl,
+    manifest_hash: actual,
+    tool_count: snap.tool_count,
+    checked_at: snap.checked_at,
+  };
+}
+
+export async function pickHealthy(providers, opts = {}) {
+  const list = (Array.isArray(providers) ? providers : [])
+    .map((p) => String(p || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (list.length === 0) {
+    throw new Error("pickHealthy requires a non-empty array of provider keys (e.g. ['anthropic', 'openai']).");
+  }
+  const fetchFn = opts.fetchFn || globalThis.fetch;
+  const apiUrl = opts.apiUrl || DEFAULT_STACK_HEALTH_URL;
+  const apiKey = opts.apiKey || process.env.QUORUMPULSE_API_KEY || "";
+  const timeoutMs = Number(opts.timeoutMs) || 2500;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const qs = encodeURIComponent(list.join(","));
+    const headers = { Accept: "application/json" };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+    const res = await fetchFn(`${apiUrl}?providers=${qs}`, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return {
+        provider: list[0],
+        status: "unknown",
+        divergence: false,
+        fallback_used: true,
+        reason: `http_${res.status}`,
+      };
+    }
+    const data = await res.json();
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const byKey = new Map(results.map((r) => [String(r.provider || "").toLowerCase(), r]));
+
+    // Pass 1: operational AND no observed API divergence
+    for (const p of list) {
+      const row = byKey.get(p);
+      const hasDivergence = Boolean(
+        row?.edge_api_probe?.honesty_gap || row?.edge_api_probe?.api_ok === false,
+      );
+      if (row && row.status === "operational" && !hasDivergence) {
+        return {
+          provider: p,
+          status: row.status,
+          divergence: false,
+          latency_ms: row.edge_api_probe?.ttfb_ms ?? row.latency_ms ?? null,
+          checked_at: row.checked_at || data.checked_at || new Date().toISOString(),
+          fallback_used: p !== list[0],
+          results,
+        };
+      }
+    }
+
+    // Pass 2: degraded (prefer degraded over major_outage / failing)
+    for (const p of list) {
+      const row = byKey.get(p);
+      if (row && (row.status === "degraded" || row.status === "partial_outage")) {
+        return {
+          provider: p,
+          status: row.status,
+          divergence: Boolean(row?.edge_api_probe?.honesty_gap),
+          latency_ms: row.edge_api_probe?.ttfb_ms ?? row.latency_ms ?? null,
+          checked_at: row.checked_at || data.checked_at || new Date().toISOString(),
+          fallback_used: p !== list[0],
+          results,
+        };
+      }
+    }
+
+    // All degraded/down — fail open to first preference
+    const first = byKey.get(list[0]);
+    return {
+      provider: list[0],
+      status: first?.status || "unknown",
+      divergence: Boolean(first?.edge_api_probe?.honesty_gap),
+      latency_ms: first?.edge_api_probe?.ttfb_ms ?? null,
+      checked_at: first?.checked_at || new Date().toISOString(),
+      fallback_used: false,
+      all_degraded: true,
+      results,
+    };
+  } catch (err) {
+    return {
+      provider: list[0],
+      status: "unknown",
+      divergence: false,
+      fallback_used: false,
+      reason: "fail_open_network",
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
