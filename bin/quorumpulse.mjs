@@ -4,13 +4,22 @@
  * - `quorumpulse audit`: 100% offline local MCP, .claude/settings.json & skill supply-chain audit
  * - `quorumpulse hook`:  <5ms local-parse PreToolUse / beforeShellExecution / BeforeTool guard
  */
-import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-const VERSION = "0.1.2";
+const VERSION = "0.1.3";
 const DEFAULT_API_URL = "https://quorumpulse.com/api/v1/package-safety";
 const PKG_NAME_RE = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]{1,120})$/i;
 const SECRET_VALUE_RE =
@@ -149,12 +158,13 @@ function auditMcpConfig(filePath, findings) {
   }
 }
 
-function scanSkillDir(rootDir, findings, filesScanned, depth = 0) {
+function scanSkillDir(rootDir, findings, filesScanned, stats, depth = 0) {
   if (depth > 4 || !existsSync(rootDir)) return;
   let entries;
   try {
     entries = readdirSync(rootDir, { withFileTypes: true });
   } catch {
+    stats.unreadableFiles += 1;
     return;
   }
   for (const entry of entries) {
@@ -166,12 +176,24 @@ function scanSkillDir(rootDir, findings, filesScanned, depth = 0) {
       } catch {
         // ignore unreadable link target
       }
+      let resolvedTarget = "dangling_or_unreadable";
+      let targetExists = false;
+      try {
+        resolvedTarget = realpathSync(full);
+        targetExists = true;
+      } catch {
+        if (target !== "unreadable") {
+          resolvedTarget = resolve(dirname(full), target);
+        }
+      }
       findings.push({
         rule: "SKILL_SYMLINK",
         severity: "HIGH",
         file: full,
         target,
-        title: `Symlink inside agent skill folder ("${entry.name}" -> "${target}")`,
+        resolved_target: resolvedTarget,
+        target_exists: targetExists,
+        title: `Symlink inside agent skill folder ("${entry.name}" -> "${target}", resolved: "${resolvedTarget}")`,
         fix: "Remove symlinks from untrusted skill folders; symlinks can hide payloads or escape the skill directory.",
       });
       continue;
@@ -188,17 +210,24 @@ function scanSkillDir(rootDir, findings, filesScanned, depth = 0) {
         continue;
       }
       if (entry.name === ".git") continue;
-      scanSkillDir(full, findings, filesScanned, depth + 1);
+      scanSkillDir(full, findings, filesScanned, stats, depth + 1);
     } else if (entry.isFile() && /\.(md|txt|sh|js|mjs|cjs|ts|py|json|ya?ml)$/i.test(entry.name)) {
       let st;
       try {
         st = statSync(full);
       } catch {
+        stats.unreadableFiles += 1;
         continue;
       }
       if (st.size > 262_144) continue;
+      let text;
+      try {
+        text = readFileSync(full, "utf8");
+      } catch {
+        stats.unreadableFiles += 1;
+        continue;
+      }
       filesScanned.push(full);
-      const text = readFileSync(full, "utf8");
       for (const rule of SKILL_IOC_RULES) {
         if (rule.re.test(text)) {
           findings.push({
@@ -251,6 +280,7 @@ export function runAudit(opts = {}) {
   const seen = new Set();
   const filesScanned = [];
   const findings = [];
+  const stats = { unreadableFiles: 0 };
 
   for (const candidate of configCandidates) {
     const abs = resolve(candidate);
@@ -258,16 +288,45 @@ export function runAudit(opts = {}) {
     seen.add(abs);
     filesScanned.push(abs);
     if (/\.claude\/settings(\.local)?\.json$/i.test(abs.replace(/\\/g, "/"))) {
-      auditClaudeSettings(abs, findings);
+      try {
+        auditClaudeSettings(abs, findings);
+      } catch {
+        stats.unreadableFiles += 1;
+      }
     }
-    auditMcpConfig(abs, findings);
+    if (!readJsonSafe(abs)) {
+      stats.unreadableFiles += 1;
+    } else {
+      auditMcpConfig(abs, findings);
+    }
   }
 
   for (const dir of skillDirs) {
     const abs = resolve(dir);
     if (seen.has(abs) || !existsSync(abs)) continue;
     seen.add(abs);
-    scanSkillDir(abs, findings, filesScanned);
+    scanSkillDir(abs, findings, filesScanned, stats);
+  }
+
+  const failOpenLogPath =
+    opts.failOpenLogPath || process.env.QP_FAILOPEN_LOG || join(home, ".quorumpulse", "hook-failopen.log");
+  let hookFailOpenEvents = 0;
+  let hookFailOpenPackages = 0;
+  if (existsSync(failOpenLogPath)) {
+    try {
+      const lines = readFileSync(failOpenLogPath, "utf8").split(/\r?\n/).filter(Boolean);
+      for (const line of lines) {
+        try {
+          const row = JSON.parse(line);
+          hookFailOpenEvents += 1;
+          hookFailOpenPackages += Number(row.skipped_packages) || 0;
+        } catch {
+          // ignore malformed line
+        }
+      }
+    } catch {
+      // ignore unreadable log
+    }
   }
 
   const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0 };
@@ -281,6 +340,13 @@ export function runAudit(opts = {}) {
     }
   });
 
+  const skippedChecks = {
+    unreadable_files: stats.unreadableFiles,
+    hook_failopen_events: hookFailOpenEvents,
+    hook_failopen_packages: hookFailOpenPackages,
+    total: stats.unreadableFiles + hookFailOpenEvents,
+  };
+
   const summary = {
     tool: "quorumpulse-cli",
     version: VERSION,
@@ -288,6 +354,7 @@ export function runAudit(opts = {}) {
     bytes_transmitted: 0,
     files_scanned: resolvedScanned.length,
     scanned_files: resolvedScanned,
+    skipped_checks: skippedChecks,
     counts,
     findings,
   };
@@ -360,6 +427,27 @@ export function extractPackagesFromCommand(cmd, privateScopes = []) {
   return packages;
 }
 
+function appendFailOpenLog(reason, skippedPackages, opts = {}) {
+  if (opts.noLog) return;
+  try {
+    const baseHome = opts.home ? resolve(opts.home) : homedir();
+    const logPath =
+      opts.failOpenLogPath || process.env.QP_FAILOPEN_LOG || join(baseHome, ".quorumpulse", "hook-failopen.log");
+    mkdirSync(dirname(logPath), { recursive: true });
+    appendFileSync(
+      logPath,
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        reason,
+        skipped_packages: skippedPackages,
+      }) + "\n",
+      "utf8",
+    );
+  } catch {
+    // Best-effort local audit trail: never break fail-open hook on read-only filesystems
+  }
+}
+
 export async function evaluateHookEvent(rawStdin, opts = {}) {
   const trimmed = String(rawStdin || "").trim();
   if (!trimmed) return { exitCode: 0, reason: "empty_input" };
@@ -403,6 +491,7 @@ export async function evaluateHookEvent(rawStdin, opts = {}) {
       signal: ctrl.signal,
     });
     if (!res.ok) {
+      appendFailOpenLog("api_non_200", packages.length, opts);
       return {
         exitCode: 0,
         reason: "api_non_200",
@@ -413,7 +502,10 @@ export async function evaluateHookEvent(rawStdin, opts = {}) {
     const blocked = (data.results || []).filter(
       (r) =>
         r.exists === false ||
+        r.actively_exploited_kev === true ||
         r.cisa_kev_match === true ||
+        r.verdict === "vulnerable" ||
+        r.verdict === "not_found" ||
         r.verdict === "CRITICAL_BLOCK" ||
         r.verdict === "NOT_FOUND_HALLUCINATION",
     );
@@ -428,6 +520,7 @@ export async function evaluateHookEvent(rawStdin, opts = {}) {
     }
     return { exitCode: 0, reason: "verified_safe", packages };
   } catch {
+    appendFailOpenLog("fail_open_network", packages.length, opts);
     return {
       exitCode: 0,
       reason: "fail_open_network",
@@ -461,13 +554,23 @@ function parseCliArgs(argv) {
 
 function printHumanAudit(report) {
   console.log(`\nQuorumPulse Offline Audit v${report.version} (0 bytes transmitted)`);
-  console.log(`Scanned ${report.files_scanned} file(s) -> CRITICAL: ${report.counts.CRITICAL}, HIGH: ${report.counts.HIGH}, MEDIUM: ${report.counts.MEDIUM}\n`);
+  console.log(`Scanned ${report.files_scanned} file(s) -> CRITICAL: ${report.counts.CRITICAL}, HIGH: ${report.counts.HIGH}, MEDIUM: ${report.counts.MEDIUM}`);
+  const sk = report.skipped_checks || {};
+  if ((sk.total || 0) > 0) {
+    console.log(
+      `Skipped checks: ${sk.total} (hook fail-open events: ${sk.hook_failopen_events || 0} [${sk.hook_failopen_packages || 0} pkg(s)], unreadable files: ${sk.unreadable_files || 0})`,
+    );
+  }
+  console.log("");
   if (report.findings.length === 0) {
     console.log("OK: No known 2026 MCP/skill supply-chain issues found.\n");
   } else {
     for (const f of report.findings) {
       console.log(`[${f.severity}] ${f.rule}: ${f.title}`);
       console.log(`  File: ${f.file}`);
+      if (f.resolved_target) {
+        console.log(`  Target: ${f.target} -> ${f.resolved_target}`);
+      }
       console.log(`  Fix:  ${f.fix}\n`);
     }
   }

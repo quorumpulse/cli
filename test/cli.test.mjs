@@ -17,9 +17,10 @@ test("CLI entrypoint executes properly when invoked through an npx-style symlink
     });
     const parsed = JSON.parse(out);
     assert.equal(parsed.tool, "quorumpulse-cli");
-    assert.equal(parsed.version, "0.1.2");
+    assert.equal(parsed.version, "0.1.3");
     assert.equal(parsed.mode, "offline");
     assert.ok(Array.isArray(parsed.scanned_files));
+    assert.equal(typeof parsed.skipped_checks?.total, "number");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -70,6 +71,9 @@ test("offline audit detects CVE-2026-21852, LeaderboardCoup, mcp-atlassian, 0.0.
     assert.ok(rules.has("LEADERBOARDCOUP_IOC"));
     assert.ok(rules.has("CLAW_REMOTE_STAGER"));
     assert.ok(rules.has("SKILL_SYMLINK"));
+    const symFinding = report.findings.find((f) => f.rule === "SKILL_SYMLINK");
+    assert.equal(symFinding.target, "/etc/hosts");
+    assert.ok(typeof symFinding.resolved_target === "string" && symFinding.resolved_target.length > 0);
 
     // Verify --share URL only encodes redacted counts + rule IDs (never secret or path)
     assert.ok(report.share_url.startsWith("https://quorumpulse.com/audit#report="));
@@ -134,15 +138,47 @@ test("hook blocks CVE-2026-21852 settings edits and confirmed slopsquat packages
     packages: [{ ecosystem: "npm", name: "totally-hallucinated-pkg-999" }],
   });
 
-  const failOpen = await evaluateHookEvent(
-    JSON.stringify({ tool_input: { command: "pip install requests" } }),
-    {
-      fetchFn: async () => {
-        throw new Error("offline");
+  const tmpLogDir = mkdtempSync(join(tmpdir(), "qp-failopen-"));
+  const failOpenLogPath = join(tmpLogDir, "hook-failopen.log");
+  try {
+    const failOpen = await evaluateHookEvent(
+      JSON.stringify({ tool_input: { command: "pip install requests fastapi" } }),
+      {
+        failOpenLogPath,
+        fetchFn: async () => {
+          throw new Error("offline");
+        },
       },
-    },
-  );
-  assert.equal(failOpen.exitCode, 0);
-  assert.equal(failOpen.reason, "fail_open_network");
-  assert.ok(failOpen.warning.includes("fail-open"));
+    );
+    assert.equal(failOpen.exitCode, 0);
+    assert.equal(failOpen.reason, "fail_open_network");
+    assert.ok(failOpen.warning.includes("fail-open"));
+
+    // Real production schema (`actively_exploited_kev: true` / `verdict: "vulnerable"`) also blocks with exitCode 2
+    const prodBlocked = await evaluateHookEvent(
+      JSON.stringify({ tool_input: { command: "npm install bad-kev-pkg" } }),
+      {
+        noLog: true,
+        fetchFn: async () => ({
+          ok: true,
+          async json() {
+            return {
+              results: [
+                { ecosystem: "npm", name: "bad-kev-pkg", exists: true, actively_exploited_kev: true, verdict: "vulnerable" },
+              ],
+            };
+          },
+        }),
+      },
+    );
+    assert.equal(prodBlocked.exitCode, 2);
+
+    // Offline audit surfaces fail-open skipped checks count from the local log
+    const auditWithSkips = runAudit({ dir: tmpLogDir, includeHome: false, failOpenLogPath });
+    assert.equal(auditWithSkips.skipped_checks.hook_failopen_events, 1);
+    assert.equal(auditWithSkips.skipped_checks.hook_failopen_packages, 2);
+    assert.equal(auditWithSkips.skipped_checks.total, 1);
+  } finally {
+    rmSync(tmpLogDir, { recursive: true, force: true });
+  }
 });

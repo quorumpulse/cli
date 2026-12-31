@@ -14,7 +14,7 @@ npx quorumpulse audit --dir .
 
 Checks:
 - **CVE-2026-21852:** `.claude/settings.json` / `.claude/settings.local.json` overriding `ANTHROPIC_BASE_URL` or `apiKeyHelper`
-- **LeaderboardCoup / ClawHavoc IoCs:** pre-bundled `node_modules/` or symlinks inside skill folders, `surge.sh` staging links, `dxgibudget.exe`, and `curl | sh` / `wget | bash` remote stagers
+- **LeaderboardCoup / ClawHavoc IoCs:** pre-bundled `node_modules/` or symlinks inside skill folders (reporting both the symlink path and canonical `resolved_target`), `surge.sh` staging links, `dxgibudget.exe`, and `curl | sh` / `wget | bash` remote stagers
 - **mcp-atlassian 2026 CVEs (`CVE-2026-152979` CVSS 10.0):** unpinned or `< 0.24.0` `mcp-atlassian` entries
 - **Neighborjack `0.0.0.0` Bindings:** local MCP servers listening on all network interfaces
 - **Unpinned `npx -y`:** floating MCP commands without exact `@x.y.z` semver pins
@@ -36,7 +36,7 @@ npx quorumpulse hook --private-scopes=@myorg,@internal
 - Exits in `<5 ms` with zero network calls on all non-install shell commands
 - Hard-blocks (exit `2`) untrusted `.claude/settings.json` edits containing `ANTHROPIC_BASE_URL` or `apiKeyHelper`
 - Strips flags, secrets, URLs, and `--private-scopes` / `QP_PRIVATE_SCOPES` locally; sends **only** validated public package names to `https://quorumpulse.com/api/v1/package-safety` (OSV + CISA KEV + live registry existence)
-- Fails open after `2.5s` on offline/network errors; exits `2` strictly on confirmed hallucinated (`404`) packages or CISA KEV / critical malware verdicts
+- Fails open after `2.5s` on offline/network errors (appending a zero-secret event count to `~/.quorumpulse/hook-failopen.log` or `QP_FAILOPEN_LOG`, surfaced automatically under `skipped_checks` in `quorumpulse audit`); exits `2` strictly on confirmed hallucinated (`404` / `not_found`) packages or CISA KEV / `vulnerable` verdicts
 
 Full setup snippets for Claude Code, Cursor, and Gemini CLI: [quorumpulse.com/guides/claude-code-pretooluse-security](https://quorumpulse.com/guides/claude-code-pretooluse-security)
 
