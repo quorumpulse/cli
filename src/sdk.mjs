@@ -54,9 +54,57 @@ function extractJsonRpcPayload(rawText) {
   return null;
 }
 
+function validateRemoteMcpUrl(rawUrl, opts = {}) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || "").trim());
+  } catch {
+    throw new Error("Invalid MCP server URL");
+  }
+  const allowHttp = Boolean(opts.allowHttp);
+  if (u.protocol !== "https:" && !(allowHttp && u.protocol === "http:")) {
+    throw new Error(`Unsupported MCP URL protocol: ${u.protocol}`);
+  }
+  if (!opts.allowPrivateHosts) {
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const isPrivate =
+      h === "localhost" ||
+      h.endsWith(".local") ||
+      h.endsWith(".internal") ||
+      h === "::1" ||
+      h.startsWith("fe80:") ||
+      h.startsWith("fc") ||
+      h.startsWith("fd") ||
+      /^127\./.test(h) ||
+      /^10\./.test(h) ||
+      /^169\.254\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+      h === "0.0.0.0";
+    if (isPrivate) {
+      throw new Error(`Blocked private or metadata host: ${h}`);
+    }
+  }
+  return u.toString();
+}
+
 export async function fetchMcpToolsHash(serverUrl, opts = {}) {
+  let safeUrl;
+  try {
+    safeUrl = validateRemoteMcpUrl(serverUrl, opts);
+  } catch (err) {
+    return {
+      ok: false,
+      url: String(serverUrl || ""),
+      http_status: null,
+      tool_count: 0,
+      manifest_hash: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
   const fetchFn = opts.fetchFn || globalThis.fetch;
   const timeoutMs = Number(opts.timeoutMs) || 6000;
+  const maxBytes = Number(opts.maxBytes) || 2 * 1024 * 1024;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const headers = {
@@ -66,23 +114,45 @@ export async function fetchMcpToolsHash(serverUrl, opts = {}) {
   };
 
   try {
-    const res = await fetchFn(serverUrl, {
+    const res = await fetchFn(safeUrl, {
       method: "POST",
       headers,
+      redirect: "error",
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
       signal: controller.signal,
     });
     if (!res.ok) {
       return {
         ok: false,
-        url: serverUrl,
+        url: safeUrl,
         http_status: res.status,
         tool_count: 0,
         manifest_hash: null,
         error: `HTTP ${res.status}`,
       };
     }
+    const contentLen = Number.parseInt(res.headers?.get?.("content-length") || "0", 10);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      return {
+        ok: false,
+        url: safeUrl,
+        http_status: res.status,
+        tool_count: 0,
+        manifest_hash: null,
+        error: "response_too_large",
+      };
+    }
     const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      return {
+        ok: false,
+        url: safeUrl,
+        http_status: res.status,
+        tool_count: 0,
+        manifest_hash: null,
+        error: "response_too_large",
+      };
+    }
     const rpc = extractJsonRpcPayload(text);
     const tools = rpc?.result?.tools;
     if (!Array.isArray(tools)) {
@@ -119,8 +189,8 @@ export async function fetchMcpToolsHash(serverUrl, opts = {}) {
 
 export async function assertMcpHash(serverUrl, expectedSha256, opts = {}) {
   const expected = String(expectedSha256 || "").trim().toLowerCase();
-  if (!expected || expected.length < 12) {
-    const err = new Error("assertMcpHash requires a valid expected SHA-256 hash.");
+  if (!/^[0-9a-f]{64}$/.test(expected)) {
+    const err = new Error("assertMcpHash requires a full 64-character hex SHA-256 digest.");
     err.code = "INVALID_EXPECTED_HASH";
     throw err;
   }
@@ -135,7 +205,7 @@ export async function assertMcpHash(serverUrl, expectedSha256, opts = {}) {
     throw err;
   }
   const actual = snap.manifest_hash.toLowerCase();
-  const matched = actual === expected || actual.startsWith(expected);
+  const matched = actual === expected;
   if (!matched) {
     const err = new Error(
       `MCP rug-pull / schema drift detected for ${serverUrl}: expected ${expected.slice(0, 16)}, got ${actual.slice(0, 16)}`,
@@ -185,7 +255,7 @@ export async function pickHealthy(providers, opts = {}) {
         provider: list[0],
         status: "unknown",
         divergence: false,
-        fallback_used: true,
+        fallback_used: false,
         reason: `http_${res.status}`,
       };
     }

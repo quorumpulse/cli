@@ -645,20 +645,34 @@ export async function runLock(opts = {}) {
     if (!existsSync(lockPath)) {
       return { ok: false, mode: "check", lock_file: lockPath, error: "lockfile_not_found", drift: [], verified: [] };
     }
-    const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+    let lock;
+    try {
+      lock = JSON.parse(readFileSync(lockPath, "utf8"));
+    } catch (err) {
+      return {
+        ok: false,
+        mode: "check",
+        lock_file: lockPath,
+        error: `invalid_lockfile_json: ${err instanceof Error ? err.message : String(err)}`,
+        drift: [],
+        verified: [],
+      };
+    }
     const entries = Object.entries(lock?.servers || {});
     const verified = [];
     const drift = [];
     const errors = [];
     for (const [name, pin] of entries) {
+      const pinUrl = pin && typeof pin === "object" ? pin.url : "";
+      const pinSha = pin && typeof pin === "object" ? pin.sha256 : "";
       try {
-        const res = await assertMcpHash(pin.url, pin.sha256, { fetchFn: opts.fetchFn });
-        verified.push({ name, url: pin.url, sha256: res.manifest_hash, tool_count: res.tool_count });
+        const res = await assertMcpHash(pinUrl, pinSha, { fetchFn: opts.fetchFn });
+        verified.push({ name, url: pinUrl, sha256: res.manifest_hash, tool_count: res.tool_count });
       } catch (err) {
         if (err?.code === "MCP_HASH_MISMATCH") {
-          drift.push({ name, url: pin.url, expected: err.expected, actual: err.actual });
+          drift.push({ name, url: pinUrl, expected: err.expected, actual: err.actual });
         } else {
-          errors.push({ name, url: pin.url, error: err instanceof Error ? err.message : String(err) });
+          errors.push({ name, url: pinUrl, error: err instanceof Error ? err.message : String(err) });
         }
       }
     }
