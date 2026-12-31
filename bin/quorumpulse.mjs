@@ -15,11 +15,11 @@ import {
   statSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-const VERSION = "0.1.3";
+const VERSION = "0.1.4";
 const DEFAULT_API_URL = "https://quorumpulse.com/api/v1/package-safety";
 const PKG_NAME_RE = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]{1,120})$/i;
 const SECRET_VALUE_RE =
@@ -158,13 +158,19 @@ function auditMcpConfig(filePath, findings) {
   }
 }
 
-function scanSkillDir(rootDir, findings, filesScanned, stats, depth = 0) {
+function recordSkip(stats, code) {
+  const key = String(code || "UNKNOWN");
+  stats.unreadableFiles += 1;
+  stats.reasons[key] = (stats.reasons[key] || 0) + 1;
+}
+
+function scanSkillDir(rootDir, resolvedProjectRoot, findings, filesScanned, stats, depth = 0) {
   if (depth > 4 || !existsSync(rootDir)) return;
   let entries;
   try {
     entries = readdirSync(rootDir, { withFileTypes: true });
-  } catch {
-    stats.unreadableFiles += 1;
+  } catch (err) {
+    recordSkip(stats, err?.code || "READDIR_ERR");
     return;
   }
   for (const entry of entries) {
@@ -186,15 +192,25 @@ function scanSkillDir(rootDir, findings, filesScanned, stats, depth = 0) {
           resolvedTarget = resolve(dirname(full), target);
         }
       }
+      let escapesRoot = false;
+      if (resolvedTarget !== "dangling_or_unreadable") {
+        const rel = relative(resolvedProjectRoot, resolvedTarget);
+        escapesRoot = rel.startsWith("..") || isAbsolute(rel);
+      }
       findings.push({
-        rule: "SKILL_SYMLINK",
-        severity: "HIGH",
+        rule: escapesRoot ? "SKILL_SYMLINK_ESCAPE" : "SKILL_SYMLINK",
+        severity: escapesRoot ? "CRITICAL" : "HIGH",
         file: full,
         target,
         resolved_target: resolvedTarget,
         target_exists: targetExists,
-        title: `Symlink inside agent skill folder ("${entry.name}" -> "${target}", resolved: "${resolvedTarget}")`,
-        fix: "Remove symlinks from untrusted skill folders; symlinks can hide payloads or escape the skill directory.",
+        escapes_root: escapesRoot,
+        title: escapesRoot
+          ? `Symlink escapes repository root ("${entry.name}" -> "${target}", resolved: "${resolvedTarget}")`
+          : `Symlink inside agent skill folder ("${entry.name}" -> "${target}", resolved: "${resolvedTarget}")`,
+        fix: escapesRoot
+          ? "Remove immediately: symlink points outside the repository root and can expose local secrets or arbitrary files to the agent."
+          : "Remove symlinks from untrusted skill folders; symlinks can hide payloads or escape the skill directory.",
       });
       continue;
     }
@@ -210,21 +226,21 @@ function scanSkillDir(rootDir, findings, filesScanned, stats, depth = 0) {
         continue;
       }
       if (entry.name === ".git") continue;
-      scanSkillDir(full, findings, filesScanned, stats, depth + 1);
+      scanSkillDir(full, resolvedProjectRoot, findings, filesScanned, stats, depth + 1);
     } else if (entry.isFile() && /\.(md|txt|sh|js|mjs|cjs|ts|py|json|ya?ml)$/i.test(entry.name)) {
       let st;
       try {
         st = statSync(full);
-      } catch {
-        stats.unreadableFiles += 1;
+      } catch (err) {
+        recordSkip(stats, err?.code || "STAT_ERR");
         continue;
       }
       if (st.size > 262_144) continue;
       let text;
       try {
         text = readFileSync(full, "utf8");
-      } catch {
-        stats.unreadableFiles += 1;
+      } catch (err) {
+        recordSkip(stats, err?.code || "READ_ERR");
         continue;
       }
       filesScanned.push(full);
@@ -280,7 +296,13 @@ export function runAudit(opts = {}) {
   const seen = new Set();
   const filesScanned = [];
   const findings = [];
-  const stats = { unreadableFiles: 0 };
+  const stats = { unreadableFiles: 0, reasons: {} };
+  let resolvedProjectRoot = projectDir;
+  try {
+    resolvedProjectRoot = realpathSync(projectDir);
+  } catch {
+    // keep projectDir
+  }
 
   for (const candidate of configCandidates) {
     const abs = resolve(candidate);
@@ -290,12 +312,12 @@ export function runAudit(opts = {}) {
     if (/\.claude\/settings(\.local)?\.json$/i.test(abs.replace(/\\/g, "/"))) {
       try {
         auditClaudeSettings(abs, findings);
-      } catch {
-        stats.unreadableFiles += 1;
+      } catch (err) {
+        recordSkip(stats, err?.code || "READ_ERR");
       }
     }
     if (!readJsonSafe(abs)) {
-      stats.unreadableFiles += 1;
+      recordSkip(stats, "JSON_PARSE");
     } else {
       auditMcpConfig(abs, findings);
     }
@@ -305,7 +327,7 @@ export function runAudit(opts = {}) {
     const abs = resolve(dir);
     if (seen.has(abs) || !existsSync(abs)) continue;
     seen.add(abs);
-    scanSkillDir(abs, findings, filesScanned, stats);
+    scanSkillDir(abs, resolvedProjectRoot, findings, filesScanned, stats);
   }
 
   const failOpenLogPath =
@@ -320,12 +342,14 @@ export function runAudit(opts = {}) {
           const row = JSON.parse(line);
           hookFailOpenEvents += 1;
           hookFailOpenPackages += Number(row.skipped_packages) || 0;
+          const rKey = String(row.reason || "fail_open");
+          stats.reasons[rKey] = (stats.reasons[rKey] || 0) + 1;
         } catch {
           // ignore malformed line
         }
       }
-    } catch {
-      // ignore unreadable log
+    } catch (err) {
+      recordSkip(stats, err?.code || "LOG_READ_ERR");
     }
   }
 
@@ -345,6 +369,7 @@ export function runAudit(opts = {}) {
     hook_failopen_events: hookFailOpenEvents,
     hook_failopen_packages: hookFailOpenPackages,
     total: stats.unreadableFiles + hookFailOpenEvents,
+    by_reason: stats.reasons,
   };
 
   const summary = {
@@ -557,9 +582,9 @@ function printHumanAudit(report) {
   console.log(`Scanned ${report.files_scanned} file(s) -> CRITICAL: ${report.counts.CRITICAL}, HIGH: ${report.counts.HIGH}, MEDIUM: ${report.counts.MEDIUM}`);
   const sk = report.skipped_checks || {};
   if ((sk.total || 0) > 0) {
-    console.log(
-      `Skipped checks: ${sk.total} (hook fail-open events: ${sk.hook_failopen_events || 0} [${sk.hook_failopen_packages || 0} pkg(s)], unreadable files: ${sk.unreadable_files || 0})`,
-    );
+    const reasonParts = Object.entries(sk.by_reason || {}).map(([k, v]) => `${v} ${k}`);
+    const reasonText = reasonParts.length > 0 ? `: ${reasonParts.join(", ")}` : "";
+    console.log(`Skipped checks: ${sk.total}${reasonText}`);
   }
   console.log("");
   if (report.findings.length === 0) {
