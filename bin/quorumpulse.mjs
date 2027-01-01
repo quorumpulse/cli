@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 import { assertMcpHash, fetchMcpToolsHash } from "../src/sdk.mjs";
 
-const VERSION = "0.1.5";
+const VERSION = "0.1.6";
 const DEFAULT_API_URL = "https://quorumpulse.com/api/v1/package-safety";
 const PKG_NAME_RE = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]{1,120})$/i;
 const SECRET_VALUE_RE =

@@ -18,7 +18,7 @@ test("CLI entrypoint executes properly when invoked through an npx-style symlink
     });
     const parsed = JSON.parse(out);
     assert.equal(parsed.tool, "quorumpulse-cli");
-    assert.equal(parsed.version, "0.1.5");
+    assert.equal(parsed.version, "0.1.6");
     assert.equal(parsed.mode, "offline");
     assert.ok(Array.isArray(parsed.scanned_files));
     assert.equal(typeof parsed.skipped_checks?.total, "number");
@@ -241,15 +241,25 @@ test("v0.1.5: mcp.lock.json pinning detects rug-pull schema drift and runtime SD
       (err) => err.code === "MCP_HASH_MISMATCH",
     );
 
-    // 5. Runtime SDK pickHealthy skips divergent OpenAI and selects healthy Anthropic
+    // 5. Runtime SDK pickHealthy skips divergent OpenAI (using live API field names: official_status_gap/status/latency_ms) and selects healthy Anthropic
     const picked = await pickHealthy(["openai", "anthropic"], {
       fetchFn: async () => ({
         ok: true,
         async json() {
           return {
             results: [
-              { provider: "openai", status: "operational", edge_api_probe: { honesty_gap: true, api_ok: false, ttfb_ms: 4200 } },
-              { provider: "anthropic", status: "operational", edge_api_probe: { honesty_gap: false, api_ok: true, ttfb_ms: 190 } },
+              {
+                provider: "openai",
+                status: "operational",
+                probe_latency_ms: 140,
+                edge_api_probe: { official_status_gap: true, status: "failing", latency_ms: 4200 },
+              },
+              {
+                provider: "anthropic",
+                status: "operational",
+                probe_latency_ms: 110,
+                edge_api_probe: { official_status_gap: false, status: "healthy", latency_ms: 190 },
+              },
             ],
           };
         },
@@ -257,6 +267,7 @@ test("v0.1.5: mcp.lock.json pinning detects rug-pull schema drift and runtime SD
     });
     assert.equal(picked.provider, "anthropic");
     assert.equal(picked.fallback_used, true);
+    assert.equal(picked.latency_ms, 190);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

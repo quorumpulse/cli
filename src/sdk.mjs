@@ -263,18 +263,30 @@ export async function pickHealthy(providers, opts = {}) {
     const results = Array.isArray(data?.results) ? data.results : [];
     const byKey = new Map(results.map((r) => [String(r.provider || "").toLowerCase(), r]));
 
+    const hasProbeDivergence = (row) =>
+      Boolean(
+        row?.edge_api_probe?.official_status_gap ||
+          row?.edge_api_probe?.honesty_gap ||
+          row?.edge_api_probe?.status === "failing" ||
+          row?.edge_api_probe?.status === "slow" ||
+          row?.edge_api_probe?.api_ok === false,
+      );
+    const getProbeLatency = (row) =>
+      row?.edge_api_probe?.latency_ms ??
+      row?.edge_api_probe?.ttfb_ms ??
+      row?.probe_latency_ms ??
+      row?.latency_ms ??
+      null;
+
     // Pass 1: operational AND no observed API divergence
     for (const p of list) {
       const row = byKey.get(p);
-      const hasDivergence = Boolean(
-        row?.edge_api_probe?.honesty_gap || row?.edge_api_probe?.api_ok === false,
-      );
-      if (row && row.status === "operational" && !hasDivergence) {
+      if (row && row.status === "operational" && !hasProbeDivergence(row)) {
         return {
           provider: p,
           status: row.status,
           divergence: false,
-          latency_ms: row.edge_api_probe?.ttfb_ms ?? row.latency_ms ?? null,
+          latency_ms: getProbeLatency(row),
           checked_at: row.checked_at || data.checked_at || new Date().toISOString(),
           fallback_used: p !== list[0],
           results,
@@ -289,8 +301,8 @@ export async function pickHealthy(providers, opts = {}) {
         return {
           provider: p,
           status: row.status,
-          divergence: Boolean(row?.edge_api_probe?.honesty_gap),
-          latency_ms: row.edge_api_probe?.ttfb_ms ?? row.latency_ms ?? null,
+          divergence: hasProbeDivergence(row),
+          latency_ms: getProbeLatency(row),
           checked_at: row.checked_at || data.checked_at || new Date().toISOString(),
           fallback_used: p !== list[0],
           results,
@@ -303,8 +315,8 @@ export async function pickHealthy(providers, opts = {}) {
     return {
       provider: list[0],
       status: first?.status || "unknown",
-      divergence: Boolean(first?.edge_api_probe?.honesty_gap),
-      latency_ms: first?.edge_api_probe?.ttfb_ms ?? null,
+      divergence: hasProbeDivergence(first),
+      latency_ms: getProbeLatency(first),
       checked_at: first?.checked_at || new Date().toISOString(),
       fallback_used: false,
       all_degraded: true,

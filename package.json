@@ -1,12 +1,16 @@
 {
   "name": "quorumpulse",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Zero-dependency offline MCP & AI skill supply-chain auditor, mcp.lock.json SHA-256 pinner, PreToolUse hook, and runtime failover SDK for Claude Code, Cursor, Windsurf, and Gemini CLI.",
   "license": "MIT",
   "type": "module",
   "main": "src/sdk.mjs",
+  "types": "src/sdk.d.ts",
   "exports": {
-    ".": "./src/sdk.mjs",
+    ".": {
+      "types": "./src/sdk.d.ts",
+      "import": "./src/sdk.mjs"
+    },
     "./cli": "./bin/quorumpulse.mjs"
   },
   "bin": {
